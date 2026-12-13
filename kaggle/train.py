@@ -6,15 +6,15 @@ One script, two cases (decided from the attached checkpoint dataset):
                  (class taken from the CSV "label" column) + 30,000 random train.txt images.
 Accuracy is always top-1 on test.txt, which is never used for training.
 
-Multi-GPU: one process per GPU (DistributedDataParallel, NCCL), started with fork so the
-script works whether Kaggle runs it as a script or a notebook. Mixed precision on the T4s.
+Multi-GPU: one process per GPU (DistributedDataParallel, NCCL), started with spawn.
+Mixed precision on the T4s. Progress is logged every 100 steps.
 Outputs (in /kaggle/working): model.pt, metrics.json, run_log.json.
 """
 import json, os, random, subprocess, sys, time
 from pathlib import Path
 
 BENCH = False            # True only for the separate 1-GPU vs 2-GPU timing run
-FIRST_EPOCHS = 16
+FIRST_EPOCHS = 18
 RETRAIN_EPOCHS = 5
 RETRAIN_SAMPLE = 30_000
 STUDENT_ID = "FA23-BCS-101"
@@ -33,7 +33,7 @@ def log(*a):
     print(f"[{(time.time() - T0) / 60:6.1f} min]", *a, flush=True)
 
 
-def walk(root, depth=5):
+def walk(root, depth=9):
     """Yield files under root, skipping the 101k image folders and macOS junk."""
     root = Path(root)
     for d, dirs, files in os.walk(root):
@@ -59,7 +59,7 @@ def find_inputs():
 
 
 def gpu_count():
-    # asked in a child process so the parent never initialises CUDA before forking the workers
+    # asked in a child process so the parent process never touches CUDA itself
     code = "import torch,json;print(json.dumps([torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]))"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     names = json.loads(out.stdout.strip().splitlines()[-1]) if out.returncode == 0 and out.stdout.strip() else []
@@ -69,6 +69,23 @@ def gpu_count():
 # ---------------------------------------------------------------- data
 def read_ids(p):
     return [l.strip() for l in open(p) if l.strip()]
+
+
+def warm_cache(root, ids, threads=64):
+    """Read every image file once, in parallel, so it sits in the OS page cache.
+
+    /kaggle/input is network storage: reading 70k JPEGs cold from 3 loader workers runs at
+    ~50 img/s, which made the first measured epoch disk-bound (and made the first benchmark
+    report a meaningless 7.8x speedup). One parallel pass up front makes every timed epoch
+    measure the GPUs, not the disk."""
+    from concurrent.futures import ThreadPoolExecutor
+    t = time.time()
+    read = lambda i: len((root / "images" / f"{i}.jpg").read_bytes())
+    with ThreadPoolExecutor(threads) as ex:
+        size = sum(ex.map(read, ids, chunksize=256))
+    sec = time.time() - t
+    log(f"page cache warmed: {len(ids)} images, {size / 2**30:.2f} GiB in {sec:.0f}s ({len(ids) / sec:.0f} files/s)")
+    return round(sec, 1)
 
 
 class Images:
@@ -147,6 +164,8 @@ def worker(rank, world, cfg):
     import math, torch, torch.distributed as dist
     from torch.nn.parallel import DistributedDataParallel as DDP
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(cfg["port"]))
+    global T0
+    T0 = cfg["t0"]                       # spawned workers re-import this file; keep one clock for the log
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     if world > 1:
@@ -157,6 +176,7 @@ def worker(rank, world, cfg):
     net = DDP(model, device_ids=[rank], gradient_as_bucket_view=True) if world > 1 else model
     train_items = [tuple(t) for t in cfg["train_items"]]
     dl = loader(train_items, root, True, rank, world, BATCH_PER_GPU, seed=cfg["seed"])
+    log(f"rank {rank}/{world} ready on {torch.cuda.get_device_name(rank)}: {len(dl)} steps per epoch")
     steps = cfg["epochs"] * len(dl)
     warm = len(dl) if cfg["warmup"] else 0
     peak = cfg["lr"] * BATCH_PER_GPU * world / 256
@@ -171,7 +191,9 @@ def worker(rank, world, cfg):
         dl.sampler.set_epoch(ep)
         torch.cuda.synchronize(); t = time.time()
         tot = torch.zeros(2, device=dev)
-        for x, y in dl:
+        for step, (x, y) in enumerate(dl, 1):
+            if rank == 0 and step % 100 == 0:   # progress, so a stall is visible within minutes
+                log(f"  epoch {ep + 1} step {step}/{len(dl)}: {step * BATCH_PER_GPU * world / (time.time() - t):.0f} img/s")
             y = y.to(dev, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.float16):
                 loss = lossf(net(to_input(x, dev)), y)
@@ -205,8 +227,10 @@ def worker(rank, world, cfg):
 
 def run(world, **cfg):
     import torch.multiprocessing as mp
-    cfg.update(port=29500 + random.randint(0, 2000), result=str(OUT / f"_result_{world}.json"))
-    mp.start_processes(worker, args=(world, cfg), nprocs=world, start_method="fork", join=True)
+    cfg.update(port=29500 + random.randint(0, 2000), result=str(OUT / f"_result_{world}.json"), t0=T0)
+    # spawn (fresh interpreter per GPU): forking a parent whose OpenMP thread pool is already
+    # running can deadlock the child, which is what hung the first benchmark attempt
+    mp.start_processes(worker, args=(world, cfg), nprocs=world, start_method="spawn", join=True)
     return json.load(open(cfg["result"]))
 
 
@@ -232,7 +256,8 @@ def main():
 
     if BENCH:
         all_train = [(i, lab(i)) for i in train_ids]
-        bench = {"gpu_names": names, "images": len(all_train), "batch_per_gpu": BATCH_PER_GPU}
+        bench = {"gpu_names": names, "images": len(all_train), "batch_per_gpu": BATCH_PER_GPU,
+                 "cache_warm_seconds": warm_cache(food, train_ids)}    # both timed epochs read from RAM
         for w in (1, 2):
             r = run(w, train_items=all_train, ckpt=None, epochs=1, lr=FIRST_LR, warmup=True,
                     skip_eval=True, save=False, **common)
@@ -245,6 +270,7 @@ def main():
 
     if ckpt is None:                                           # ---- first run
         log(f"FIRST RUN: ImageNet ResNet-50, {len(train_ids)} train images, {FIRST_EPOCHS} epochs, {n_gpu} GPUs")
+        warm_cache(food, train_ids + test_ids)
         r = run(n_gpu, train_items=[(i, lab(i)) for i in train_ids], ckpt=None, epochs=FIRST_EPOCHS,
                 lr=FIRST_LR, warmup=True, skip_eval=False, save=True, **common)
         metrics = {"accuracy": round(r["accuracy"], 4), "model_version": "first-run", "trained_on_batch": "none",
@@ -266,6 +292,7 @@ def main():
         items = new + [(i, lab(i)) for i in sample]
         log(f"RETRAIN on batch '{batch}': {len(new)} batch rows (skipped {bad}) + {len(sample)} train.txt "
             f"images, {RETRAIN_EPOCHS} epochs from {ckpt / 'model.pt'}")
+        warm_cache(food, [i for i, _ in items] + test_ids)
         r = run(n_gpu, train_items=items, ckpt=str(ckpt / "model.pt"), epochs=RETRAIN_EPOCHS, lr=RETRAIN_LR,
                 warmup=False, skip_eval=False, save=True, **common)
         metrics = {"accuracy": round(r["accuracy"], 4), "model_version": "pending", "trained_on_batch": batch,
@@ -278,4 +305,5 @@ def main():
     log("METRICS", json.dumps(metrics))
 
 
-main()   # unconditional: workers are forked, so nothing re-imports this file
+if __name__ == "__main__":   # required: spawned workers import this file as __mp_main__
+    main()

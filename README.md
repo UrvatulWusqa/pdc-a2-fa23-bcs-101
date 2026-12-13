@@ -41,7 +41,7 @@ private datasets: `…-data`, which holds the ID lists and batches, and `…-ckp
 currently in production.
 
 * **First run** (no `model.pt` in the checkpoint dataset): ImageNet-pretrained ResNet-50, all of
-  `train.txt`, 16 epochs, one process per GPU (DDP over NCCL), mixed precision, SGD with warm-up and a
+  `train.txt`, 18 epochs, one process per GPU (DDP over NCCL), mixed precision, SGD with warm-up and a
   cosine schedule, label smoothing 0.1.
 * **Later runs** (a `model.pt` exists): load it and train 5 more epochs on the new batch rows plus
   30,000 random `train.txt` images. The class always comes from the CSV `label` column.

@@ -1,5 +1,5 @@
 {
-  "id": "urva101/pdc-a2-fa23-bcs-101-train",
+  "id": "rameeshaakram/pdc-a2-fa23-bcs-101-train",
   "title": "pdc-a2-fa23-bcs-101-train",
   "code_file": "train.py",
   "language": "python",
@@ -11,8 +11,8 @@
   "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
     "dansbecker/food-101",
-    "urva101/pdc-a2-fa23-bcs-101-data",
-    "urva101/pdc-a2-fa23-bcs-101-ckpt"
+    "rameeshaakram/pdc-a2-fa23-bcs-101-data",
+    "rameeshaakram/pdc-a2-fa23-bcs-101-ckpt"
   ],
   "competition_sources": [],
   "kernel_sources": []
